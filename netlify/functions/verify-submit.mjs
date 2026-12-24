@@ -1,14 +1,10 @@
 import { getStore } from '@netlify/blobs';
-import { jsonResponse, preflightResponse, isValidEmail, sendEmail, FROM_ADDRESS_HELLO } from './_shared.mjs';
+import {
+  jsonResponse, preflightResponse, isValidEmail, sendEmail, escapeHtml,
+  FROM_ADDRESS_HELLO, ENQUIRY_RECIPIENT, LEADS_STORE
+} from './_shared.mjs';
 
 const MAX_ATTEMPTS = 5;
-const ENQUIRY_RECIPIENT = 'recogst.contact@gmail.com';
-
-function escapeHtml(str) {
-  return String(str || '').replace(/[&<>"']/g, c => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[c]));
-}
 
 export default async (req) => {
   const origin = req.headers.get('origin') || '';
@@ -80,9 +76,25 @@ export default async (req) => {
       `
     });
   } catch (err) {
+    // Notification failed (e.g. sending quota hit). Keep the lead, fully filled in and
+    // flagged, so it appears in the daily report — the visitor's enquiry isn't lost.
     console.error('enquiry sendEmail failed', err);
-    return jsonResponse(502, { success: false, error: 'email_send_failed' }, origin);
+    const leads = getStore(LEADS_STORE);
+    const prev = (await leads.get(email, { type: 'json' })) || {};
+    await leads.setJSON(email, {
+      ...prev,
+      email, name, phone, requestFor, message,
+      firstRequestedAt: prev.firstRequestedAt || Date.now(),
+      lastRequestedAt: Date.now(),
+      verified: true,
+      notifyFailed: true,
+      reportedAt: null
+    });
+    return jsonResponse(200, { success: true }, origin);
   }
+
+  // Enquiry delivered to the owner — this lead no longer needs following up.
+  await getStore(LEADS_STORE).delete(email);
 
   // Confirmation to the visitor — best-effort, doesn't fail the request if it has a hiccup
   try {

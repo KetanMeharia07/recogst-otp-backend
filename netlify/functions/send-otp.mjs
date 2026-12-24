@@ -1,5 +1,5 @@
 import { getStore } from '@netlify/blobs';
-import { jsonResponse, preflightResponse, isValidEmail, generateOtp, sendEmail } from './_shared.mjs';
+import { jsonResponse, preflightResponse, isValidEmail, generateOtp, sendEmail, clip, LEADS_STORE } from './_shared.mjs';
 
 const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const RESEND_COOLDOWN_MS = 45 * 1000; // 45 seconds between sends to the same email
@@ -29,11 +29,30 @@ export default async (req) => {
     return jsonResponse(429, { success: false, error: 'cooldown', waitSeconds }, origin);
   }
 
+  // Save the lead before attempting the send, so it survives a failed or bounced code.
+  const leads = getStore(LEADS_STORE);
+  const prevLead = await leads.get(email, { type: 'json' });
+  const now = Date.now();
+  const lead = {
+    email,
+    name: clip(body.name, 100) || prevLead?.name || '',
+    phone: clip(body.phone, 30) || prevLead?.phone || '',
+    requestFor: clip(body.requestFor, 40) || prevLead?.requestFor || '',
+    message: clip(body.message, 2000) || prevLead?.message || '',
+    firstRequestedAt: prevLead?.firstRequestedAt || now,
+    lastRequestedAt: now,
+    codesRequested: (prevLead?.codesRequested || 0) + 1,
+    lastOtpEmailId: null,
+    sendFailed: false,
+    reportedAt: null
+  };
+  await leads.setJSON(email, lead);
+
   const otp = generateOtp();
   const record = { otp, expiresAt: Date.now() + OTP_TTL_MS, attempts: 0, lastSentAt: Date.now() };
 
   try {
-    await sendEmail({
+    const sent = await sendEmail({
       to: email,
       subject: `Your RecoGST verification code: ${otp}`,
       text: `Your RecoGST verification code is ${otp}. It expires in 10 minutes. If you didn't request this, you can ignore this email.`,
@@ -47,8 +66,12 @@ export default async (req) => {
         </div>
       `
     });
+    lead.lastOtpEmailId = sent?.id || null;
+    await leads.setJSON(email, lead);
   } catch (err) {
     console.error('sendEmail failed', err);
+    lead.sendFailed = true;
+    await leads.setJSON(email, lead);
     return jsonResponse(502, { success: false, error: 'email_send_failed' }, origin);
   }
 
